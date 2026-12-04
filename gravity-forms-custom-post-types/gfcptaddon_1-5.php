@@ -66,11 +66,12 @@ if ( ! class_exists( 'GFCPTAddon1_5' ) ) {
 
 		function get_form_parent_post_id( $form ) {
 			foreach ( $form['fields'] as $field ) {
-				if ( $field['type'] == 'select' && $field['setParentPost'] ) {
+				if ( $field['type'] == 'select' && rgar( $field, 'setParentPost' ) ) {
 					$forms_class = class_exists( 'RGForms' ) ? 'RGForms' : 'GFForms';
 					$parent_id   = $forms_class::post( 'input_' . $field['id'] );
 
-					return $parent_id;
+					// Never trust the posted ID: it must be one of the posts this field actually offered.
+					return $this->validate_parent_post_id( $parent_id, $field );
 				}
 			}
 
@@ -102,7 +103,7 @@ if ( ! class_exists( 'GFCPTAddon1_5' ) ) {
 					<select id="field_populate_custom_post_type"
 							onchange="SetFieldProperty('saveAsCPT', jQuery(this).val());">
 						<?php foreach ( $this->get_post_types( $form_id ) as $post_type ) : ?>
-							<option value="<?php echo $post_type->name; ?>" <?php selected( 'post', $post_type->name ); ?>><?php echo $post_type->label . ' (' . $post_type->name . ')'; ?></option>
+							<option value="<?php echo esc_attr( $post_type->name ); ?>" <?php selected( 'post', $post_type->name ); ?>><?php echo esc_html( $post_type->label . ' (' . $post_type->name . ')' ); ?></option>
 						<?php endforeach; ?>
 					</select>
 				</li>
@@ -128,7 +129,7 @@ if ( ! class_exists( 'GFCPTAddon1_5' ) ) {
 							style="margin-top:10px; display:none;">
 						<option value="" style="color:#999;">Select a Taxonomy</option>
 						<?php foreach ( $this->get_taxonomies( $form_id ) as $taxonomy ) : ?>
-							<option value="<?php echo $taxonomy->name; ?>"><?php echo $taxonomy->label . ' (' . $taxonomy->name . ')'; ?></option>
+							<option value="<?php echo esc_attr( $taxonomy->name ); ?>"><?php echo esc_html( $taxonomy->label . ' (' . $taxonomy->name . ')' ); ?></option>
 						<?php endforeach; ?>
 					</select>
 				</li>
@@ -145,7 +146,7 @@ if ( ! class_exists( 'GFCPTAddon1_5' ) ) {
 							<?php
 							foreach ( $this->get_post_types( $form_id ) as $post_type ) :
 								?>
-								<option value="<?php echo $post_type->name; ?>"><?php echo $post_type->label . ' (' . $post_type->name . ')'; ?></option>
+								<option value="<?php echo esc_attr( $post_type->name ); ?>"><?php echo esc_html( $post_type->label . ' (' . $post_type->name . ')' ); ?></option>
 							<?php endforeach; ?>
 						</select>
 						<input type="checkbox" class="check_parent"
@@ -170,7 +171,7 @@ if ( ! class_exists( 'GFCPTAddon1_5' ) ) {
 							foreach ( $this->get_taxonomies( $form_id ) as $taxonomy ) :
 								if ( $taxonomy->hierarchical === false ) :
 									?>
-									<option value="<?php echo $taxonomy->name; ?>"><?php echo $taxonomy->label . ' (' . $taxonomy->name . ')'; ?></option>
+									<option value="<?php echo esc_attr( $taxonomy->name ); ?>"><?php echo esc_html( $taxonomy->label . ' (' . $taxonomy->name . ')' ); ?></option>
 								<?php endif; ?>
 							<?php endforeach; ?>
 

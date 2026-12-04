@@ -275,6 +275,63 @@ if ( ! class_exists( 'GFCPTAddonBase' ) ) {
 			return 0;
 		}
 
+		/**
+		 * Resolve a submitted parent post ID to a post this field actually offered.
+		 *
+		 * The value arrives straight from the request. Gravity Forms only protects a choice field from tampering
+		 * while state validation applies, and GF_Field::is_state_validation_supported() turns that off whenever the
+		 * field allows dynamic population or has validateState disabled. On such a form an unauthenticated submitter
+		 * could otherwise set the new post's parent to any post ID on the site, including private and draft posts.
+		 *
+		 * The allowed set is rebuilt on the server from the field's own choices, so it honours every gfcpt_* filter
+		 * that shaped the rendered options.
+		 *
+		 * @param mixed    $parent_id The submitted parent post ID.
+		 * @param GF_Field $field     The field the value was submitted for.
+		 *
+		 * @return int The validated post ID, or 0 when the value was not one of the field's choices.
+		 */
+		public function validate_parent_post_id( $parent_id, $field ) {
+
+			if ( ! is_scalar( $parent_id ) ) {
+				return 0;
+			}
+
+			// Only a canonical post ID is considered: absint() would read "-10" and "10 OR 1=1" as 10.
+			$parent_id = trim( (string) $parent_id );
+
+			if ( $parent_id === '' || ! ctype_digit( $parent_id ) ) {
+				return 0;
+			}
+
+			$parent_id = (int) $parent_id;
+
+			if ( ! $parent_id ) {
+				return 0;
+			}
+
+			$post_type = $this->get_field_post_type( $field );
+
+			if ( ! $post_type ) {
+				return 0;
+			}
+
+			$choices = rgar( $field, 'choices' );
+
+			// setup_form() populates choices on gform_pre_submission_filter; rebuild them if anything skipped that.
+			if ( ! is_array( $choices ) || empty( $choices ) ) {
+				$choices = $this->load_post_type_choices( $post_type, '', $field );
+			}
+
+			foreach ( $choices as $choice ) {
+				if ( (int) rgar( $choice, 'value' ) === $parent_id ) {
+					return $parent_id;
+				}
+			}
+
+			return 0;
+		}
+
 		function get_taxonomies( $form_id, $args = array() ) {
 
 			$args = wp_parse_args( $args, array(
@@ -310,7 +367,8 @@ if ( ! class_exists( 'GFCPTAddonBase' ) ) {
 	}
 
 		function load_post_type_choices( $post_type, $first_choice, $field ) {
-			$posts = $this->load_posts_hierarchical( $post_type, $field->formId, $field->id );
+			$choices = array();
+			$posts   = $this->load_posts_hierarchical( $post_type, $field->formId, $field->id );
 			if ( $first_choice === '' || $first_choice === 'First Choice' ) {
 				// if no default option is specified, dynamically create based on post type name
 				$post_type_obj = get_post_type_object( $post_type );
@@ -563,7 +621,7 @@ if ( ! class_exists( 'GFCPTAddonBase' ) ) {
 
 					break;
 				case 'text':
-					$terms = array_filter( explode( ',', $entry[ $field->id ] ) );
+					$terms = $this->sanitize_submitted_terms( rgar( $entry, (string) $field->id ), $field );
 					break;
 				default:
 					$terms = (int) $entry[ $field->id ];
@@ -578,14 +636,75 @@ if ( ! class_exists( 'GFCPTAddonBase' ) ) {
 
 		}
 
-		function get_term_name( $term_id, $field ) {
+		/**
+		 * Turn a submitted comma-separated tag value into the terms that may be created from it.
+		 *
+		 * This value comes from a public submission and wp_set_object_terms() creates any term that does not exist
+		 * yet, so the list is trimmed, de-duplicated and bounded rather than passed through as submitted.
+		 *
+		 * @param mixed    $value The submitted field value.
+		 * @param GF_Field $field The field the value was submitted for.
+		 *
+		 * @return array The term names to save.
+		 */
+		public function sanitize_submitted_terms( $value, $field ) {
+
+			if ( ! is_string( $value ) || $value === '' ) {
+				return array();
+			}
+
+			$form_id = (int) rgar( $field, 'formId' );
+			$field_id = rgar( $field, 'id' );
+
+			// WordPress stores term names in a 200 character column; anything longer is truncated rather than dropped.
+			$max_terms  = (int) gf_apply_filters( array( 'gfcpt_max_terms', $form_id, $field_id ), 50, $field );
+			$max_length = (int) gf_apply_filters( array( 'gfcpt_max_term_length', $form_id, $field_id ), 200, $field );
+
+			$terms = array();
+
+			foreach ( explode( ',', $value ) as $term ) {
+
+				$term = trim( $term );
+
+				if ( $term === '' ) {
+					continue;
+				}
+
+				if ( $max_length > 0 && function_exists( 'mb_substr' ) ) {
+					$term = mb_substr( $term, 0, $max_length );
+				} elseif ( $max_length > 0 ) {
+					$term = substr( $term, 0, $max_length );
+				}
+
+				$terms[] = $term;
+
+				if ( $max_terms > 0 && count( $terms ) >= $max_terms ) {
+					break;
+				}
+			}
+
+			return array_values( array_unique( $terms ) );
+		}
+
+		/**
+		 * @param mixed    $term_id The term ID stored in the entry.
+		 * @param GF_Field $field   The field the value belongs to.
+		 * @param bool     $escape  Whether to escape the term name for HTML output. Pass false when the caller
+		 *                          escapes (GF's get_value_entry_detail()) or outputs to a non-HTML format (export).
+		 *
+		 * @return mixed The term name, or the value unchanged when this field is not populated by a taxonomy.
+		 */
+		function get_term_name( $term_id, $field, $escape = true ) {
 
 			$return = $term_id;
 
 			if ( $field->populateTaxonomy && ! empty( $term_id ) ) {
 				$term = get_term( (int) $term_id, $field->populateTaxonomy );
-				if ( ! is_wp_error( $term ) ) {
-					$return = $term->name;
+				// get_term() returns null for a term that no longer exists; reading ->name on it is fatal on PHP 8.
+				if ( $term && ! is_wp_error( $term ) ) {
+					// GF escapes the entry value before gform_entry[ies]_field_value and echoes the filtered result
+					// raw, so a substituted name must be escaped here or it reaches the admin unescaped.
+					$return = $escape ? esc_html( $term->name ) : $term->name;
 				}
 			}
 
@@ -600,63 +719,83 @@ if ( ! class_exists( 'GFCPTAddonBase' ) ) {
 		 *
 		 * @return mixed|string
 		 */
-		function display_term_name_on_entry_detail( $value, $field, $entry, $form ) {
+		function display_term_name_on_entry_detail( $value, $field, $entry, $form, $escape = true ) {
 
 			if ( $field->populateTaxonomy && in_array( $field->get_input_type(), array( 'checkbox', 'multiselect' ) ) ) {
 				$values = GFFormsModel::get_lead_field_value( $entry, $field );
 				if ( $field->get_input_type() === 'multiselect' ) {
 					$values = json_decode( $values );
 				}
+				if ( ! is_array( $values ) ) {
+					return $value;
+				}
 				foreach ( $values as &$_value ) {
-					$_value = $this->get_term_name( $_value, $field );
+					// get_value_entry_detail() escapes each item itself; escaping here would double-encode.
+					$_value = $this->get_term_name( $_value, $field, false );
 				}
 				return $field->get_value_entry_detail( $values );
 			}
 
-			return $this->get_term_name( $value, $field );
+			return $this->get_term_name( $value, $field, $escape );
 		}
 
-		function display_term_name_on_entry_list( $value, $form_id, $field_id, $entry = null ) {
+		function display_term_name_on_entry_list( $value, $form_id, $field_id, $entry = null, $escape = true ) {
 
 			if ( is_numeric( $field_id ) ) {
 				$form  = GFAPI::get_form( $form_id );
-				$value = $this->display_term_name_on_entry_detail( $value, GFAPI::get_field( $form, $field_id ), $entry, $form );
+				$value = $this->display_term_name_on_entry_detail( $value, GFAPI::get_field( $form, $field_id ), $entry, $form, $escape );
 			}
 
 			return $value;
 		}
 
 		function display_term_name_on_export( $value, $form_id, $field_id, $entry = null ) {
-			return $this->display_term_name_on_entry_list( $value, $form_id, $field_id, $entry );
+			// Exports are not HTML; escaping here would write entities into the CSV.
+			return $this->display_term_name_on_entry_list( $value, $form_id, $field_id, $entry, false );
 		}
 
-		function get_post_title( $post_id, $field ) {
+		/**
+		 * @param mixed    $post_id The post ID stored in the entry.
+		 * @param GF_Field $field   The field the value belongs to.
+		 * @param bool     $escape  Whether to escape the post title for HTML output. Pass false when the value is
+		 *                          headed somewhere that is not HTML, such as an export.
+		 *
+		 * @return mixed The post title, or the value unchanged when this field is not populated by a post type.
+		 */
+		function get_post_title( $post_id, $field, $escape = true ) {
 
-			if ( $field->populatePostType && ! empty( $post_id ) ) {
+			if ( $field && $field->populatePostType && ! empty( $post_id ) ) {
 				$post = get_post( $post_id );
 
-				return $post ? $post->post_title : $post_id;
+				if ( ! $post ) {
+					return $post_id;
+				}
+
+				// A post title submitted by an unauthenticated visitor only passes through kses, which still allows
+				// anchors and other markup, and GF echoes this filter's result into the admin unescaped.
+				return $escape ? esc_html( $post->post_title ) : $post->post_title;
 			}
 
 			return $post_id;
 		}
 
-		function display_post_title_on_entry_detail( $value, $field, $entry, $form ) {
-			return $this->get_post_title( $value, $field );
+		function display_post_title_on_entry_detail( $value, $field, $entry, $form, $escape = true ) {
+			return $this->get_post_title( $value, $field, $escape );
 		}
 
-		function display_post_title_on_entry_list( $value, $form_id, $field_id ) {
+		function display_post_title_on_entry_list( $value, $form_id, $field_id, $entry = null, $escape = true ) {
 
 			if ( is_numeric( $field_id ) ) {
 				$field = GFFormsModel::get_field( GFAPI::get_form( $form_id ), $field_id );
-				$value = $this->get_post_title( $value, $field );
+				$value = $this->get_post_title( $value, $field, $escape );
 			}
 
 			return $value;
 		}
 
-		function display_post_title_on_export( $value, $form_id, $field_id ) {
-			return $this->display_post_title_on_entry_list( $value, $form_id, $field_id );
+		function display_post_title_on_export( $value, $form_id, $field_id, $entry = null ) {
+			// Exports are not HTML; escaping here would write entities into the CSV.
+			return $this->display_post_title_on_entry_list( $value, $form_id, $field_id, $entry, false );
 		}
 
 	}
